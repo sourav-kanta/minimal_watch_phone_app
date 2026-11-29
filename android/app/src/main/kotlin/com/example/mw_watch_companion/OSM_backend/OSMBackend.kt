@@ -40,6 +40,7 @@ class OSMBackend(
     fun refreshData(latitude: Double, longitude: Double, bearingDegrees: Float?) {
         val currentCache = mapFetch.getMapCache(latitude, longitude, navigationScope)
         val routeRoadList = osmRouter.getRoute(GeoPoint(latitude, longitude), navigationScope)
+        if (!navigationActive.get()) return
         if (currentCache == null && routeRoadList == null) return
         // Start processing viewport
         val outView = viewportRenderer.render(
@@ -52,11 +53,10 @@ class OSMBackend(
         // outView.printView()
         // Serialize and queue packet
         val blob = viewSerializer.serialize(outView)
-        if (navigationActive.get()) {
-            if (!Events.bus.tryPublish(Event.MapFrameSend(blob, firmwareApp))) {
-                Log.i("OSMBackend", "Event bus rejected map frame")
-            }
+        if (!Events.bus.tryPublish(Event.MapFrameSend(blob, firmwareApp))) {
+            Log.i("OSMBackend", "Event bus rejected map frame")
         }
+
 
     }
 

@@ -1,48 +1,83 @@
-
 package com.example.mw_watch_companion.OSM_backend
 
 class ViewSerializer {
-
-    private fun highwayCode(type: String): Int = when (type) {
-        "navigation_route" -> 0
-        "motorway", "motorway_link" -> 1
-        "trunk", "trunk_link" -> 2
-        "primary", "primary_link" -> 3
-        "secondary", "secondary_link" -> 4
-        "tertiary", "tertiary_link" -> 5
-        "residential", "living_street" -> 6
-        "unclassified", "road" -> 7
-        "service" -> 8
-        "pedestrian", "footway", "path", "cycleway",
-        "steps", "track", "bridleway" -> 9
-        else -> 10
+    companion object {
+        private const val FRAME_HEADER_SIZE = 2
+        private const val POLY_HEADER_SIZE = 2
+        private const val POINT_SIZE = 2
+        private const val MAX_POINTS_PER_POLYLINE = 255
+        private const val MAX_FRAME_BYTES = 1024
     }
+
+    private data class EncodedPolyline(
+        val code: Int,
+        val points: List<ViewPoint>
+    )
 
     fun serialize(view: View): UByteArray {
         require(view.width == 128 && view.height == 160)
 
-        val SEGMENT_SIZE = 5
-        val segments = view.segments.filter {
-            (it.start.x != it.end.x || it.start.y != it.end.y) &&
-            highwayCode(it.highwayType) in 0..5
+        val grouped = Array(MAX_RENDER_HIGHWAY_CODE + 1) { ArrayList<List<ViewPoint>>() }
+
+        for (poly in view.polylines) {
+            val code = poly.highwayCode
+            if (code !in ROUTE_HIGHWAY_CODE..MAX_RENDER_HIGHWAY_CODE) continue
+            if (poly.points.size < 2) continue
+
+            for (pt in poly.points) {
+                require(pt.x in 0 until view.width && pt.y in 0 until view.height)
+            }
+            grouped[code].add(poly.points)
         }
-        val output = UByteArray(segments.size * SEGMENT_SIZE)
+
+        val selected = Array(MAX_RENDER_HIGHWAY_CODE + 1) { ArrayList<EncodedPolyline>() }
+        var totalBytes = FRAME_HEADER_SIZE
+
+        outer@ for (code in ROUTE_HIGHWAY_CODE..MAX_RENDER_HIGHWAY_CODE) {
+            for (chain in grouped[code]) {
+                var startIdx = 0
+                while (startIdx < chain.size - 1) {
+                    val maxPointsByBudget =
+                        (MAX_FRAME_BYTES - totalBytes - POLY_HEADER_SIZE) / POINT_SIZE
+                    if (maxPointsByBudget < 2) break@outer
+
+                    val endIdx = minOf(
+                        startIdx + MAX_POINTS_PER_POLYLINE,
+                        startIdx + maxPointsByBudget,
+                        chain.size
+                    )
+                    val chunk = chain.subList(startIdx, endIdx)
+                    selected[code].add(EncodedPolyline(code, chunk))
+                    totalBytes += POLY_HEADER_SIZE + chunk.size * POINT_SIZE
+
+                    if (endIdx == chain.size) break
+                    startIdx = endIdx - 1
+                }
+            }
+        }
+
+        val polylines = ArrayList<EncodedPolyline>()
+        for (code in MAX_RENDER_HIGHWAY_CODE downTo ROUTE_HIGHWAY_CODE) {
+            polylines.addAll(selected[code])
+        }
+
+        val polylineCount = polylines.size
+        require(polylineCount <= 0xFFFF) { "Too many polylines: $polylineCount" }
+
+        val output = UByteArray(totalBytes)
         var offset = 0
+        output[offset++] = (polylineCount and 0xFF).toUByte()
+        output[offset++] = ((polylineCount ushr 8) and 0xFF).toUByte()
 
-        for (segment in segments) {
-            require(segment.start.x in 0 until view.width)
-            require(segment.start.y in 0 until view.height)
-            require(segment.end.x in 0 until view.width)
-            require(segment.end.y in 0 until view.height)
-
-            output[offset++] = highwayCode(segment.highwayType).toUByte()
-            output[offset++] = segment.start.x.toUByte()
-            output[offset++] = segment.start.y.toUByte()
-            output[offset++] = segment.end.x.toUByte()
-            output[offset++] = segment.end.y.toUByte()
+        for (poly in polylines) {
+            output[offset++] = poly.code.toUByte()
+            output[offset++] = poly.points.size.toUByte()
+            for (pt in poly.points) {
+                output[offset++] = pt.x.toUByte()
+                output[offset++] = pt.y.toUByte()
+            }
         }
 
         return output
     }
-
 }
