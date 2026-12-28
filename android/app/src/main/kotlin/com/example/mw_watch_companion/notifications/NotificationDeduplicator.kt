@@ -2,7 +2,8 @@ package com.example.mw_watch_companion.notifications
 
 import kotlinx.coroutines.*
 import java.util.concurrent.ConcurrentHashMap
-import java.util.zip.CRC32C
+import java.util.zip.CRC32
+import android.util.Log
 
 class NotificationDeduplicator(
     private val scope: CoroutineScope,
@@ -21,7 +22,7 @@ class NotificationDeduplicator(
     }
 
     fun generateCRC(payload: UByteArray): Long {
-        val crc = CRC32C()
+        val crc = CRC32()
         crc.update(payload.asByteArray())
         return crc.value
     }
@@ -34,7 +35,7 @@ class NotificationDeduplicator(
         
         val removed = beforeSize - cache.size
         if (removed > 0) {
-            println("Deduplicator: Cleaned up $removed expired entries.")
+            Log.i("Notification", "Deduplicator: Cleaned up $removed expired entries.")
         }
     }
 

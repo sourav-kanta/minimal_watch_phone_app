@@ -6,11 +6,14 @@ import android.companion.BluetoothLeDeviceFilter
 import android.companion.CompanionDeviceManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanResult
 import android.bluetooth.BluetoothDevice
 import android.os.Build
+import android.os.Parcelable
+import java.util.Locale
 import android.util.Log
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -34,8 +37,8 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
     private var activity: Activity? = null
     private var pendingResult: MethodChannel.Result? = null
     private val COMPANION_REQ_CODE = 8998
-    private var permissionManager: PermissionManager? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var activityBinding: ActivityPluginBinding? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel = MethodChannel(binding.binaryMessenger, "com.example.mw_watch_companion/methods")
@@ -53,12 +56,21 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
                     result.error("NO_ACTIVITY", "Valid activity framework instance unavailable", null)
                     return
                 }
+                if (pendingResult != null) {
+                    result.error(
+                        "ASSOCIATION_IN_PROGRESS",
+                        "A companion association is already in progress",
+                        null
+                    )
+                    return
+                }
                 pendingResult = result
                 disassociateOldDevices()
                 launchCompanionPicker()
             }
             "requestStartupPermissions" -> {
-                if (activity == null || permissionManager == null) {
+                val currentActivity = activity
+                if (currentActivity == null) {
                     result.error(
                         "NO_ACTIVITY",
                         "Activity unavailable",
@@ -74,27 +86,36 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
                     )
                     return
                 }
-                pendingPermissionResult = result
-                permissionManager!!.requestStartupPermissions()
-                if (permissionManager!!.hasLocationPermission() &&
-                    permissionManager!!.hasBluetoothConnectPermission()
+                if (PermissionManager.hasLocationPermission(currentActivity) &&
+                    PermissionManager.hasBluetoothConnectPermission(currentActivity)
                 ) {
-                    pendingPermissionResult?.success(
+                    result.success(
                         mapOf(
                             "location" to true,
                             "bluetoothConnect" to true,
-                            "fineLocation" to permissionManager!!.hasPermission(
+                            "fineLocation" to PermissionManager.hasPermission(
+                                currentActivity,
                                 android.Manifest.permission.ACCESS_FINE_LOCATION
                             )
                         )
                     )
-                    pendingPermissionResult = null
+                    return
                 }
+                pendingPermissionResult = result
+                PermissionManager.requestStartupPermissions(currentActivity)
             }
             "startNavigation" -> {
                 val currentActivity = activity
                 if (currentActivity == null) {
                     result.error("NO_ACTIVITY", "Activity unavailable", null)
+                    return
+                }
+                if (!PermissionManager.hasLocationPermission(currentActivity)) {
+                    result.error(
+                        "NAVIGATION_PERMISSION",
+                        "Location permission is required for navigation",
+                        null
+                    )
                     return
                 }
                 val args = call.arguments as? Map<*, *>
@@ -130,10 +151,7 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
                     result.error("NO_ACTIVITY", "Activity unavailable", null)
                     return
                 }
-                val intent = Intent(currentActivity, NavigationService::class.java).apply {
-                    action = NavigationService.ACTION_STOP
-                }
-                currentActivity.startService(intent)
+                currentActivity.stopService(Intent(currentActivity, NavigationService::class.java))
                 result.success(null)
             }
             else -> result.notImplemented()
@@ -142,28 +160,50 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
 
     private fun disassociateOldDevices() {
         Log.i("BlePlugin", "Deleting old associations")
-        val deviceManager = activity?.getSystemService(Context.COMPANION_DEVICE_SERVICE) as CompanionDeviceManager
-        val associations = deviceManager?.associations ?: return
-        for(address in associations) {
-            deviceManager.disassociate(address)
-            Log.i("BlePlugin", "Cleared association $address")
+        BleConnectionManager.disconnectBluetooth()
+        val deviceManager = activity?.getSystemService(Context.COMPANION_DEVICE_SERVICE) as? CompanionDeviceManager
+                            ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            for (info in deviceManager.myAssociations) {
+                deviceManager.disassociate(info.id)
+                Log.i("BlePlugin", "Cleared association id=${info.id} mac=${info.deviceMacAddress}")
+            }
+        } else {
+            val associations = deviceManager.associations ?: return
+            for (address in associations) {
+                deviceManager.disassociate(address)
+                Log.i("BlePlugin", "Cleared association $address")
+            }
         }
     }
 
     private fun launchCompanionPicker() {
         Log.i("Plugin", "Selecting new device")
-        val ctx = activity ?: return
-        val manager = ctx.getSystemService(Context.COMPANION_DEVICE_SERVICE) as CompanionDeviceManager
+        val ctx = activity ?: run {
+            pendingResult?.error("NO_ACTIVITY", "Activity unavailable", null)
+            pendingResult = null
+            return
+        }
+        val manager = ctx.getSystemService(Context.COMPANION_DEVICE_SERVICE) as? CompanionDeviceManager
+            ?: run {
+                pendingResult?.error("NO_CDM", "CompanionDeviceManager unavailable", null)
+                pendingResult = null
+                return
+            }
         val filter = BluetoothLeDeviceFilter.Builder().build()
-        val request = AssociationRequest.Builder().setDeviceProfile(AssociationRequest.DEVICE_PROFILE_WATCH)
-                                                  .addDeviceFilter(filter).setSingleDevice(false).build()
+        val request = AssociationRequest.Builder()
+            .setDeviceProfile(AssociationRequest.DEVICE_PROFILE_WATCH)
+            .addDeviceFilter(filter)
+            .setSingleDevice(false)
+            .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             manager.associate(request, ctx.mainExecutor, object : CompanionDeviceManager.Callback() {
-                override fun onAssociationPending(intentSender: android.content.IntentSender) {
-                    activity?.startIntentSenderForResult(intentSender, COMPANION_REQ_CODE, null, 0, 0, 0)
+                override fun onAssociationPending(intentSender: IntentSender) {
+                    launchIntentSender(intentSender)
                 }
                 override fun onFailure(error: CharSequence?) {
+                    Log.e("BlePlugin", "Error : " + error.toString())
                     pendingResult?.error("ASSOCIATION_ERROR", error?.toString(), null)
                     pendingResult = null
                 }
@@ -171,7 +211,7 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
         } else {
             manager.associate(request, object : CompanionDeviceManager.Callback() {
                 override fun onDeviceFound(launcher: android.content.IntentSender) {
-                    activity?.startIntentSenderForResult(launcher, COMPANION_REQ_CODE, null, 0, 0, 0)
+                    launchIntentSender(launcher)
                 }
                 override fun onFailure(error: CharSequence?) {
                     Log.e("BlePlugin", "Error : " + error.toString())
@@ -182,28 +222,66 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
         }
     }
 
+    private fun launchIntentSender(intentSender: IntentSender) {
+        val currentActivity = activity
+        if (currentActivity == null) {
+            pendingResult?.error("NO_ACTIVITY", "Activity unavailable", null)
+            pendingResult = null
+            return
+        }
+        try {
+            currentActivity.startIntentSenderForResult(
+                intentSender, COMPANION_REQ_CODE, null, 0, 0, 0
+            )
+        } catch (e: IntentSender.SendIntentException) {
+            Log.e("BlePlugin", "Failed to launch companion picker", e)
+            pendingResult?.error("ASSOCIATION_ERROR", e.message, null)
+            pendingResult = null
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode == COMPANION_REQ_CODE) {
             if (resultCode == Activity.RESULT_OK && data != null) {
-                val device: BluetoothDevice? = when {
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
-                        val info = data.getParcelableExtra(CompanionDeviceManager.EXTRA_ASSOCIATION, android.companion.AssociationInfo::class.java)
-                        info?.associatedDevice?.bleDevice?.device ?: info?.associatedDevice?.bluetoothDevice
+                var device: BluetoothDevice? = null
+                var macAddress: String? = null
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val info = data.getParcelableExtra(
+                        CompanionDeviceManager.EXTRA_ASSOCIATION,
+                        android.companion.AssociationInfo::class.java
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        device = info?.associatedDevice?.bleDevice?.device
+                            ?: info?.associatedDevice?.bluetoothDevice
                     }
-                    else -> {
-                        val scan: ScanResult? = data.getParcelableExtra(CompanionDeviceManager.EXTRA_DEVICE)
-                        scan?.device ?: data.getParcelableExtra(CompanionDeviceManager.EXTRA_DEVICE)
+                    macAddress = device?.address
+                        ?: info?.deviceMacAddress?.toString()?.uppercase(Locale.ROOT)
+                } else {
+                    val extra: Parcelable? = data.getParcelableExtra(CompanionDeviceManager.EXTRA_DEVICE)
+                    device = when (extra) {
+                        is ScanResult -> extra.device
+                        is BluetoothDevice -> extra
+                        else -> null
                     }
+                    macAddress = device?.address
                 }
-                if (device != null) {
-                    pendingResult?.success(device.address)
-                    Log.i("Plugin", device.address)
+
+                if (macAddress != null) {
+                    pendingResult?.success(macAddress)
+                    Log.i("BlePlugin", "Associated device: $macAddress")
                     val ctx = activity
-                    if(ctx!=null) {
-                        BleConnectionManager.connect(ctx, device.address.toString())
+                    if (ctx != null) {
+                        if (device != null) {
+                            BleConnectionManager.connect(ctx, device)
+                        } else {
+                            BleConnectionManager.connect(ctx, macAddress)
+                        }
                     }
-                    val deviceManager = activity?.getSystemService(CompanionDeviceManager::class.java)
-                    deviceManager?.startObservingDevicePresence(device.address.toString())
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val deviceManager = activity?.getSystemService(CompanionDeviceManager::class.java)
+                        deviceManager?.startObservingDevicePresence(macAddress)
+                    }
                 } else {
                     pendingResult?.error("NULL_DEVICE", "Failed to parse hardware device details", null)
                 }
@@ -225,57 +303,67 @@ class BlePlugin: FlutterPlugin, MethodChannel.MethodCallHandler, EventChannel.St
             return false
         }
 
-        val manager = permissionManager
-        if (manager == null) {
-            pendingPermissionResult?.error(
-                "NO_ACTIVITY",
-                "Activity unavailable",
-                null
-            )
+        val currentActivity = activity
+        if (currentActivity == null) {
+            pendingPermissionResult?.error("NO_ACTIVITY", "Activity unavailable", null)
             pendingPermissionResult = null
             return true
         }
         pendingPermissionResult?.success(
             mapOf(
-                "location" to manager.hasLocationPermission(),
-                "fineLocation" to manager.hasPermission(
+                "location" to PermissionManager.hasLocationPermission(currentActivity),
+                "fineLocation" to PermissionManager.hasPermission(
+                    currentActivity,
                     android.Manifest.permission.ACCESS_FINE_LOCATION
                 ),
-                "bluetoothConnect" to manager.hasBluetoothConnectPermission()
+                "bluetoothConnect" to PermissionManager.hasBluetoothConnectPermission(currentActivity)
             )
         )
         pendingPermissionResult = null
         return true
     }
 
+    private fun attachActivity(binding: ActivityPluginBinding) {
+        detachActivityListeners()
+        activityBinding = binding
+        activity = binding.activity
+        binding.addActivityResultListener(this)
+        binding.addRequestPermissionsResultListener(this)
+    }
+
+    private fun detachActivityListeners() {
+        activityBinding?.removeActivityResultListener(this)
+        activityBinding?.removeRequestPermissionsResultListener(this)
+        activityBinding = null
+        activity = null
+    }
+
     override fun onAttachedToActivity(b: ActivityPluginBinding) {
-        activity = b.activity
-        permissionManager = PermissionManager(b.activity)
-        b.addActivityResultListener(this)
-        b.addRequestPermissionsResultListener(this)
+        attachActivity(b)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        activity = null
-        permissionManager = null
+        detachActivityListeners()
     }
 
     override fun onReattachedToActivityForConfigChanges(b: ActivityPluginBinding) {
-        activity = b.activity
-        permissionManager = PermissionManager(b.activity)
-        b.addActivityResultListener(this)
-        b.addRequestPermissionsResultListener(this)
+        attachActivity(b)
     }
 
     override fun onDetachedFromActivity() {
-         pendingPermissionResult?.error(
+        pendingResult?.error(
+            "NO_ACTIVITY",
+            "Activity detached during companion association",
+            null
+        )
+        pendingResult = null
+        pendingPermissionResult?.error(
             "NO_ACTIVITY",
             "Activity detached during permission request",
             null
         )
         pendingPermissionResult = null
-        activity = null
-        permissionManager = null
+        detachActivityListeners()
     }
 
 

@@ -7,13 +7,11 @@ import android.os.Build
 import android.content.Context
 import androidx.core.content.ContextCompat
 
-class PermissionManager(private val context: Context) {
+object PermissionManager {
 
-    companion object {
-        const val REQUEST_CODE = 8999
-    }
+    const val REQUEST_CODE = 8999
 
-    fun hasPermission(permission: String): Boolean {
+    fun hasPermission(context: Context, permission: String): Boolean {
         if (permission == Manifest.permission.BLUETOOTH_CONNECT &&
             Build.VERSION.SDK_INT < Build.VERSION_CODES.S
         ) {
@@ -26,25 +24,24 @@ class PermissionManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun hasLocationPermission(): Boolean {
-        return hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
-            hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+    fun hasLocationPermission(context: Context): Boolean {
+        return hasPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ||
+            hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
     }
 
-    fun hasBluetoothConnectPermission(): Boolean {
-        return hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun hasBluetoothConnectPermission(context: Context): Boolean {
+        return hasPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
     }
 
-    fun requestStartupPermissions() {
-        val activity = context as? Activity ?: return
+    fun requestStartupPermissions(activity: Activity) {
         val permissions = mutableListOf<String>()
 
-        if (!hasLocationPermission()) {
+        if (!hasLocationPermission(activity)) {
             permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
             permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION)
         }
 
-        if (!hasBluetoothConnectPermission()) {
+        if (!hasBluetoothConnectPermission(activity)) {
             permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
 

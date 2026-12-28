@@ -152,9 +152,7 @@ class BleMultiPacketGenerator {
 
         val header = BleMessageHeader.parseHeader(headerBytes) ?: return null
 
-        return BleMessage(header).apply {
-            this.payload = payload
-        }
+        return BleMessage(header, payload = payload)
     }
 
     private fun toByteArray(bytes: UByteArray): ByteArray =

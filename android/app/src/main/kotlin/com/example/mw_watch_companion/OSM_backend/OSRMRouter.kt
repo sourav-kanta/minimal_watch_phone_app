@@ -9,13 +9,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sqrt
+import okhttp3.Request
+
+import com.example.mw_watch_companion.common.AppHttpClient
 
 class OSRMRouter(
     private val destination: GeoPoint,
@@ -229,7 +230,7 @@ class OSRMRouter(
 
     private suspend fun fetchRoute(
         start: GeoPoint
-    ): List<RoadWay> = withContext(Dispatchers.IO) {
+    ): List<RoadWay> = withContext(Dispatchers.Default) {
         requireValidCoordinate(start)
 
         val url = buildString {
@@ -241,98 +242,90 @@ class OSRMRouter(
             append("?overview=full&geometries=geojson&steps=false")
         }
 
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "MWWatchCompanion/0.1.0")
+            .header("Accept", "application/json")
+            .get()
+            .build()
 
-            setRequestProperty("User-Agent", "MWWatchCompanion/0.1.0")
-            setRequestProperty("Accept", "application/json")
-        }
+        val result = AppHttpClient.execute(
+            request = request,
+            connectTimeoutMs = timeoutMs.toLong(),
+            readTimeoutMs = timeoutMs.toLong()
+        )
 
-        try {
-            val statusCode = connection.responseCode
-
-            val stream = if (statusCode in 200..299) {
-                connection.inputStream
-            } else {
-                connection.errorStream
-            }
-
-            val body = stream?.bufferedReader()?.use { it.readText() }
-                ?: throw IOException(
-                    "OSRM returned HTTP $statusCode without a response body"
-                )
-
-            if (statusCode !in 200..299) {
-                throw IOException("OSRM HTTP $statusCode: $body")
-            }
-
-            val response = JSONObject(body)
-            val code = response.optString("code")
-
-            if (code != "Ok") {
-                throw IOException(
-                    "OSRM routing failed: ${response.optString("message", code)}"
-                )
-            }
-
-            val routes = response.optJSONArray("routes")
-                ?: throw IOException("OSRM response has no routes")
-
-            if (routes.length() == 0) {
-                throw IOException("OSRM returned no routes")
-            }
-
-            val geometry = routes
-                .getJSONObject(0)
-                .getJSONObject("geometry")
-
-            if (geometry.optString("type") != "LineString") {
-                throw IOException("Unexpected OSRM geometry type")
-            }
-
-            val points = geometry.getJSONArray("coordinates")
-            val coordinates = ArrayList<GeoPoint>(points.length())
-
-            for (i in 0 until points.length()) {
-                val point = points.getJSONArray(i)
-
-                if (point.length() < 2) {
-                    throw IOException("Invalid route coordinate at index $i")
-                }
-
-                val coordinate = GeoPoint(
-                    latitude = point.getDouble(1),
-                    longitude = point.getDouble(0)
-                )
-
-                try {
-                    requireValidCoordinate(coordinate)
-                } catch (e: IllegalArgumentException) {
-                    throw IOException(
-                        "Invalid route coordinate at index $i",
-                        e
-                    )
-                }
-
-                coordinates.add(coordinate)
-            }
-
-            if (coordinates.size < 2) {
-                throw IOException("OSRM returned fewer than two route points")
-            }
-
-            listOf(
-                RoadWay(
-                    id = ROUTE_WAY_ID,
-                    highwayType = ROUTE_HIGHWAY_TYPE,
-                    vertices = coordinates
-                )
+        val body = result.body
+            ?: throw IOException(
+                "OSRM returned HTTP ${result.code} without a response body"
             )
-        } finally {
-            connection.disconnect()
+
+        if (!result.isSuccessful) {
+            throw IOException("OSRM HTTP ${result.code}: $body")
         }
+
+        val response = JSONObject(body)
+        val code = response.optString("code")
+
+        if (code != "Ok") {
+            throw IOException(
+                "OSRM routing failed: ${response.optString("message", code)}"
+            )
+        }
+
+        val routes = response.optJSONArray("routes")
+            ?: throw IOException("OSRM response has no routes")
+
+        if (routes.length() == 0) {
+            throw IOException("OSRM returned no routes")
+        }
+
+        val geometry = routes
+            .getJSONObject(0)
+            .getJSONObject("geometry")
+
+        if (geometry.optString("type") != "LineString") {
+            throw IOException("Unexpected OSRM geometry type")
+        }
+
+        val points = geometry.getJSONArray("coordinates")
+        val coordinates = ArrayList<GeoPoint>(points.length())
+
+        for (i in 0 until points.length()) {
+            val point = points.getJSONArray(i)
+
+            if (point.length() < 2) {
+                throw IOException("Invalid route coordinate at index $i")
+            }
+
+            val coordinate = GeoPoint(
+                latitude = point.getDouble(1),
+                longitude = point.getDouble(0)
+            )
+
+            try {
+                requireValidCoordinate(coordinate)
+            } catch (e: IllegalArgumentException) {
+                throw IOException(
+                    "Invalid route coordinate at index $i",
+                    e
+                )
+            }
+
+            coordinates.add(coordinate)
+        }
+
+        if (coordinates.size < 2) {
+            throw IOException("OSRM returned fewer than two route points")
+        }
+
+        listOf(
+            RoadWay(
+                id = ROUTE_WAY_ID,
+                highwayType = ROUTE_HIGHWAY_TYPE,
+                vertices = coordinates
+            )
+        )
     }
 
     private fun requireValidCoordinate(point: GeoPoint) {

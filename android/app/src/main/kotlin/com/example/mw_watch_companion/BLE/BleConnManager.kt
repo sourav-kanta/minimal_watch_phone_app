@@ -1,6 +1,5 @@
 package com.example.mw_watch_companion.BLE
 
-import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.content.Context
 import android.os.Handler
@@ -12,22 +11,34 @@ import com.example.mw_watch_companion.common.Events
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import android.annotation.SuppressLint
+
+import com.example.mw_watch_companion.common.PermissionManager
 
 @SuppressLint("MissingPermission")
 object BleConnectionManager {
     @Volatile
-    var connectionState = BleConnectionState.DISCONNECTED
-        private set 
-    @Volatile
-    var effectiveMtu = 20
-        private set
     private var bluetoothGatt: BluetoothGatt? = null
     private var retryCount = 0
     private const val MAX_RETRIES = 5
+    private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private val mainHandler = Handler(Looper.getMainLooper())
     private var dataChannel: BleDataChannel = BleDataChannel()
     private var appContext: Context? = null
-    private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var pendingRetry: Runnable? = null
+    private val writeMutex = Mutex()
+    private val writeLock = Any()
+    private var pendingWrite: CompletableDeferred<Int>? = null
+    private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val fsm = BleConnectionStateMachine(mainHandler) { _ ->
+        tearDownBT(shouldRetry = true)
+    }
+    val connectionState: BleConnectionState
+        get() = fsm.currentState
 
     init {
         Events.bus.subscribe<Event.NotificationSend>(eventScope) { event ->
@@ -40,82 +51,93 @@ object BleConnectionManager {
             }
         }
     }
-    
+
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            Log.i("BLE", "status=$status newState=$newState")
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    if(gatt == null) return
-                    Log.i("BLE_Manager", "Connected to device")
-                    Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.CONNECTED.name}")
-                    connectionState = BleConnectionState.CONNECTED
-                    retryCount = 0
-                    // Check return type
-                    var success = gatt?.discoverServices() ?: false
-                    if(!success) {
-                        Log.i("BLE Manager", "Service discovery failed, disconnect")
-                        disconnectDevice(gatt)                        
-                    }
+            mainHandler.post {
+                if(gatt != bluetoothGatt) return@post
+                if(status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    Log.i("BleConnManager", "BLE disconnected! Tearing down gatt!")
+                    tearDownBT(true )
                 }
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    Log.i("BLE_Manager", "Disconnected from device")
-                    if(connectionState != BleConnectionState.DISCONNECTED) {
-                        val device = gatt.device
-                        dataChannel.pause()
-                        closeGatt()
-                        handleRetryLogic(device)
+                else if(newState == BluetoothProfile.STATE_CONNECTED) {
+                    if(!fsm.transitionTo(BleConnectionState.MTU_REQUESTED) || !gatt.requestMtu(BleServiceParams.maxMTU)) {
+                        Log.e("BleConnManager", "Unable to request MTU. Disconnecting!")
+                        tearDownBT(true)
                     }
                 }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int) {
-            if(status == BluetoothGatt.GATT_SUCCESS) {
-                effectiveMtu = if(mtu>=3) mtu-3 else 0
-                Log.i("BleManager", "Updated MTU to $effectiveMtu")
-                // Pause the consumers, hotswap the txChannel and
-                // then resume work
-                dataChannel.pause()
-                dataChannel.updateMtu(effectiveMtu)
-                if(connectionState == BleConnectionState.READY) {
-                    dataChannel.resume()
+            mainHandler.post {
+                if(gatt == null || gatt != bluetoothGatt) return@post
+                if(connectionState == BleConnectionState.MTU_REQUESTED &&
+                    status == BluetoothGatt.GATT_SUCCESS && mtu >= BleServiceParams.maxMTU) {
+                    if(!fsm.transitionTo(BleConnectionState.DISCOVERING_SERVICES) || !gatt.discoverServices()) {
+                        Log.e("BleConnManager", "Unable to request service discovery. Disconnecting!")
+                        tearDownBT(true)
+                    }
                 }
-            }
-            else {
-                Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.MTU_REJECTED.name}")
-                connectionState = BleConnectionState.MTU_REJECTED        
+                else {
+                    Log.e("BleConnManager", "Invalid MTU change $mtu. Disconnecting!")
+                    tearDownBT(true)
+                }
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
-            if(status == BluetoothGatt.GATT_SUCCESS) {
-                Log.i("BleManager", "Discovered Services")
-                val success = subscribeToCharacteristic(BleServiceParams.SERVICE_UUID, BleServiceParams.TX_CHAR_UUID)  
-                if(!success) {
-                    Log.i("BleManager", "Failed subscribing to Services")
-                    disconnectDevice(gatt)
+            mainHandler.post {
+                if(gatt == null || gatt != bluetoothGatt) return@post
+                if(connectionState == BleConnectionState.DISCOVERING_SERVICES && status == BluetoothGatt.GATT_SUCCESS) {
+                    if (!fsm.transitionTo(BleConnectionState.SUBSCRIBING) ||
+                        !subscribeToCharacteristic(gatt, BleServiceParams.SERVICE_UUID, BleServiceParams.TX_CHAR_UUID)
+                    ) {
+                        Log.e("BleManager", "Failed to subscribe to TX characteristic")
+                        tearDownBT(true)
+                    }
                 }
                 else {
-                    Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.SUBSCRIPTION_STARTED.name}")
-                    connectionState = BleConnectionState.SUBSCRIPTION_STARTED
+                    Log.e("BleConnManager", "Unable to discover services. Disconnecting!")
+                    tearDownBT(true)
                 }
             }
-            else {
-                Log.i("BleManager", "Failed discovering Services")
-                disconnectDevice(gatt)
+        }
+
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            mainHandler.post {
+                if(gatt == null || gatt != bluetoothGatt) return@post
+                if(connectionState == BleConnectionState.SUBSCRIBING && status == BluetoothGatt.GATT_SUCCESS &&
+                   descriptor.uuid == CCCD_UUID && descriptor.characteristic.uuid == BleServiceParams.TX_CHAR_UUID) {
+                    if (!fsm.transitionTo(BleConnectionState.READY)) {
+                        Log.e("BleManager", "Failed to transition to ready")
+                        tearDownBT(true)
+                    }
+                    else {
+                        retryCount = 0
+                        dataChannel.resume()
+                    }
+                }
+                else {
+                    Log.e("BleConnManager", "Unable to subscribe to service. Disconnecting!")
+                    tearDownBT(true)
+                }
             }
         }
 
         // Android 13+
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            if (gatt != bluetoothGatt || connectionState != BleConnectionState.READY) {
+                Log.e("BleConnManager", "Connection not established or unknown device (${gatt.device.address}). Dropping packet")
+                return
+            }
             if(characteristic.uuid == BleServiceParams.TX_CHAR_UUID) {
                 val rawBytes: ByteArray = value.clone()
                 Log.i("BleManager", "Received notification of size ${rawBytes.size}")
                 val hexData = rawBytes.joinToString(separator = " ") { String.format("%02X", it) }
-                dataChannel.acceptNewPacket(mainHandler, rawBytes)
+                dataChannel.acceptNewPacket(rawBytes)
                 Log.i("BleManager", "Data : [ $hexData ]")
-            
+
             }
         }
 
@@ -123,137 +145,160 @@ object BleConnectionManager {
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             if(characteristic.uuid == BleServiceParams.TX_CHAR_UUID) {
-                val rawBytes = characteristic.value?.clone() ?: return
-                Log.i("BleManager", "Received notification of size ${rawBytes.size}")
-                val hexData = rawBytes.joinToString(separator = " ") { String.format("%02X", it) }
-                dataChannel.acceptNewPacket(mainHandler, rawBytes)
-                Log.i("BleManager", "Data : [ $hexData ]")
+                characteristic.value?.let { onCharacteristicChanged(gatt, characteristic, it) }
             }
         }
 
-        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-            if (status == BluetoothGatt.GATT_SUCCESS && descriptor.uuid == CCCD_UUID) {
-                val parentCharUuid = descriptor.characteristic.uuid
-                Log.d("BLE", "Successfully subscribed to notifications for: $parentCharUuid")
-                Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.READY.name}")
-                var success = gatt?.requestMtu(BleServiceParams.maxMTU) ?: false
-                Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.MTU_REQUESTED.name}")
-                connectionState = BleConnectionState.MTU_REQUESTED
-                if(!success) {
-                    Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.MTU_REJECTED.name}")
-                    connectionState = BleConnectionState.MTU_REJECTED                        
-                } 
-                connectionState = BleConnectionState.READY
-                dataChannel.resume() 
-            }
-            else {
-                Log.i("BleManager", "Failed discovering Services")
-                disconnectDevice(gatt)
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (gatt != bluetoothGatt || characteristic.uuid != BleServiceParams.RX_CHAR_UUID) return
+            synchronized(writeLock) {
+                pendingWrite?.complete(status)
             }
         }
+
     }
 
     // Android 13+
     fun connect(context: Context, device: BluetoothDevice) {
-        if(connectionState == BleConnectionState.DISCONNECTED) {
-            Log.i("BleManager", "Connecting to peripheral")
+        val currCtx = context.applicationContext
+        if (!PermissionManager.hasBluetoothConnectPermission(currCtx)) {
+            Log.e("BleConnManager", "Missing BLUETOOTH_CONNECT permission; cannot connect")
+            return
         }
-        else { 
-            Log.e("BleManager", "Already in connected state")
-            disconnectDevice(bluetoothGatt)
-            
-        }
-        appContext = context.applicationContext
-
         mainHandler.post {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            appContext = currCtx
+            if(connectionState != BleConnectionState.DISCONNECTED &&
+               device.address == bluetoothGatt?.device?.address) {
+                Log.w("BleConnManager", "Double connect called! Skipping")
+                return@post
             }
-            else {
-                bluetoothGatt = device.connectGatt(context, false, gattCallback)
-            }
+            val deviceName = device.name ?: "Unknown device"
+            Log.i("BleConnManager", "Trying to connect to $deviceName")
+            // Close any existing connections
+            tearDownBT(false)
+            retryCount = 0
+            openGatt(currCtx, device)
         }
     }
 
     // Android 12
     fun connect(context: Context, macid: String) {
-        appContext = context.applicationContext
-        val bleManager: BluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val bluetoothAdapter = bleManager.adapter
-        val device:BluetoothDevice? = bluetoothAdapter?.getRemoteDevice(macid)
+        if (!PermissionManager.hasBluetoothConnectPermission(context)) {
+            Log.e("BleConnManager", "Missing BLUETOOTH_CONNECT permission; cannot connect")
+            return
+        }
+        val bleManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            ?: run {
+                Log.e("BleConnManager", "Unable to get BLE manager")
+                return
+            }
 
-        if( device!= null) {
-            val deviceName = device.name ?: "Unknown device"
-            Log.i("BleManager", "Trying to connect to $deviceName")
+        val device = try {
+            bleManager.adapter?.getRemoteDevice(macid)
+        } catch (e: IllegalArgumentException) {
+            Log.e("BleConnManager", "Invalid MAC address: $macid", e)
+            return
+        }
+
+        if (device != null) {
             connect(context, device)
-        }
-        else {
-            Log.i("BleManager", "Unable to fetch device")
-        }
-    }
-
-    private fun handleRetryLogic(device: BluetoothDevice) {
-        val currentContext = appContext ?: return
-        if(connectionState == BleConnectionState.DISCONNECTED) {
-            if (retryCount < MAX_RETRIES) {
-                retryCount++
-                val delayMs = (Math.pow(2.0, retryCount.toDouble()) * 1000).toLong()
-                mainHandler.postDelayed({
-                    if (connectionState == BleConnectionState.DISCONNECTED) {
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                            bluetoothGatt = device.connectGatt(
-                                currentContext, false, gattCallback,
-                                BluetoothDevice.TRANSPORT_LE
-                            )
-                        } else {
-                            bluetoothGatt = device.connectGatt(currentContext, false, gattCallback)
-                        }
-                    }
-                }, delayMs)
-            }
-            else {
-                Log.e("BleManager", "Couldn't reconnect to device")
-            }
+        } else {
+            Log.i("BleConnManager", "Unable to fetch device")
         }
     }
 
-    // Write to RX characteristic
-    @SuppressLint("MissingPermission")
-    fun writeCharacteristic(serviceUuid: UUID, charUuid: UUID, payload: ByteArray): Boolean {
-        val gatt = bluetoothGatt ?: return false
-        val service = gatt.getService(serviceUuid) ?: return false
-        val char = service.getCharacteristic(charUuid) ?: return false
+    fun disconnectBluetooth() {
+        mainHandler.post {
+            retryCount = 0
+            tearDownBT(shouldRetry = false)
+        }
+    }
 
-        if(connectionState != BleConnectionState.READY) return false
+    suspend fun writeCharacteristicAndWait(
+        payload: ByteArray,
+        serviceUuid: UUID = BleServiceParams.SERVICE_UUID,
+        charUuid: UUID = BleServiceParams.RX_CHAR_UUID,
+        timeoutMs: Long = BleServiceParams.maxWriteTimeout
+    ): BleWriteResult = writeMutex.withLock {
+        val gatt = bluetoothGatt ?: return@withLock BleWriteResult.REJECTED
+        if (connectionState != BleConnectionState.READY) return@withLock BleWriteResult.REJECTED
+        val service = gatt.getService(serviceUuid) ?: return@withLock BleWriteResult.REJECTED
+        val char = service.getCharacteristic(charUuid) ?: return@withLock BleWriteResult.REJECTED
+
+        val deferred = CompletableDeferred<Int>()
+        synchronized(writeLock) {
+            if (connectionState != BleConnectionState.READY || bluetoothGatt !== gatt) {
+                return@withLock BleWriteResult.REJECTED
+            }
+            pendingWrite = deferred
+        }
 
         val writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        val isSuccess = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(char, payload, writeType) == BluetoothStatusCodes.SUCCESS
-        } else {
-            char.writeType = writeType
-            char.value = payload
-            gatt.writeCharacteristic(char)
+        val queued = try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                val rc = gatt.writeCharacteristic(char, payload, writeType)
+                if (rc != BluetoothStatusCodes.SUCCESS) {
+                    Log.w("BleConnManager", "writeCharacteristic rejected rc=$rc size=${payload.size}")
+                }
+                rc == BluetoothStatusCodes.SUCCESS
+            } else {
+                char.writeType = writeType
+                char.value = payload
+                val success = gatt.writeCharacteristic(char)
+                if(!success) {
+                    Log.w("BleConnManager", "writeCharacteristic returned false size=${payload.size}")
+                }
+                success
+            }
+        } catch (e: Exception) {
+            Log.w("BleConnManager", "writeCharacteristic threw during write", e)
+            false
         }
 
-        if (!isSuccess) {
-            Log.e("BleConnManager", "!!! PACKET DROPPED !!! Failed to queue write. Size: ${payload.size} bytes. Status: $isSuccess")
-        } else {
-            Log.d("BleConnManager", "Packet queued successfully. Size: ${payload.size} bytes")
+        if (!queued) {
+            synchronized(writeLock) { if (pendingWrite === deferred) pendingWrite = null }
+            return@withLock BleWriteResult.REJECTED
         }
 
-        return isSuccess
+        val status = try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            synchronized(writeLock) { if (pendingWrite === deferred) pendingWrite = null }
+        }
+
+        when (status) {
+            BluetoothGatt.GATT_SUCCESS -> {
+                Log.d("BleConnManager", "Packet sent. Size: ${payload.size} bytes")
+                BleWriteResult.SUCCESS
+            }
+            null -> {
+                Log.e("BleConnManager", "onCharacteristicWrite timed out (${timeoutMs}ms, size=${payload.size}); disconnecting!")
+                mainHandler.post {
+                    if (gatt === bluetoothGatt) {
+                        tearDownBT(shouldRetry = true)
+                    }
+                }
+                BleWriteResult.TIMED_OUT
+            }
+            else -> {
+                Log.w("BleConnManager", "Write failed status=$status size=${payload.size}")
+                BleWriteResult.REJECTED
+            }
+        }
     }
 
     // Subscribe to notifications on the TX char
-    private fun subscribeToCharacteristic(serviceUuid: UUID, charUuid: UUID): Boolean {
-        val gatt = bluetoothGatt ?: return false
+    private fun subscribeToCharacteristic(gatt: BluetoothGatt, serviceUuid: UUID, charUuid: UUID): Boolean {
         val service = gatt.getService(serviceUuid) ?: return false
         val char = service.getCharacteristic(charUuid) ?: return false
-        
-        gatt.setCharacteristicNotification(char, true)
-        val descriptor = char.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")) ?: return false
-        
+
+        if(!gatt.setCharacteristicNotification(char, true)) return false
+        val descriptor = char.getDescriptor(CCCD_UUID) ?: return false
+
         return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
         } else {
@@ -262,22 +307,59 @@ object BleConnectionManager {
         }
     }
 
-    fun closeGatt() {
-        if(connectionState != BleConnectionState.DISCONNECTED) {
-            bluetoothGatt?.close()
-            bluetoothGatt = null
-            Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.DISCONNECTED.name}")
-            connectionState = BleConnectionState.DISCONNECTED
+    // Only to be run from mainHandler thread
+    private fun openGatt(ctx: Context, device: BluetoothDevice) {
+        if(!fsm.transitionTo(BleConnectionState.CONNECTING)) return
+        val gatt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } else {
+            device.connectGatt(ctx, false, gattCallback)
+        }
+        bluetoothGatt = gatt
+        if (gatt == null) {
+            Log.e("BleConnManager", "Unable to connect to device. Retrying!")
+            tearDownBT(shouldRetry = true, fallbackDevice = device)
         }
     }
 
-    private fun disconnectDevice(gatt: BluetoothGatt?) {
-        val device = gatt?.device
-        if(device != null) {
-            dataChannel.pause()
-            closeGatt()
+    // Only to be called from mainHandler thread
+    private fun tearDownBT(shouldRetry: Boolean, fallbackDevice: BluetoothDevice? = null) {
+        pendingRetry?.let { mainHandler.removeCallbacks(it) }
+        pendingRetry = null
+        val oldGatt = bluetoothGatt
+        val device = oldGatt?.device ?: fallbackDevice
+        bluetoothGatt = null
+        fsm.reset()
+        dataChannel.pause()
+        synchronized(writeLock) {
+            pendingWrite?.complete(BluetoothGatt.GATT_FAILURE)
+            pendingWrite = null
         }
-        connectionState = BleConnectionState.DISCONNECTED
-        Log.i("BLE Manager", "State changed : ${connectionState.name} -> ${BleConnectionState.DISCONNECTED.name}")
+        oldGatt?.disconnect()
+        oldGatt?.close()
+        if(shouldRetry && device != null) {
+            scheduleRetry(device)
+        }
+    }
+
+    // only to be called from mainHaindler thread
+    private fun scheduleRetry(device: BluetoothDevice) {
+        val currentContext = appContext ?: return
+        pendingRetry?.let { mainHandler.removeCallbacks(it) }
+        pendingRetry = null
+        if (retryCount >= MAX_RETRIES) {
+            Log.e("BleManager", "Couldn't reconnect to device after $retryCount staggered retries")
+            return
+        }
+        retryCount++
+        val delayMs = (1 shl retryCount) * 1000L
+        val runnable = Runnable {
+            pendingRetry = null
+            if(connectionState == BleConnectionState.DISCONNECTED) {
+                openGatt(currentContext, device)
+            }
+        }
+        pendingRetry = runnable
+        mainHandler.postDelayed(runnable, delayMs)
     }
 }

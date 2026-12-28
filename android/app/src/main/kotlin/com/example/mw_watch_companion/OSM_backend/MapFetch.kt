@@ -9,15 +9,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.tan
+import okhttp3.FormBody
+import okhttp3.Request
+
+import com.example.mw_watch_companion.common.AppHttpClient
 
 class MapFetch(
     private val zoomLevel: Int = 16,
@@ -141,7 +142,7 @@ class MapFetch(
     private suspend fun fetch(
         latitude: Double,
         longitude: Double
-    ): MapCache = withContext(Dispatchers.IO) {
+    ): MapCache = withContext(Dispatchers.Default) {
         require(latitude.isFinite() && latitude in -90.0..90.0)
         require(longitude.isFinite() && longitude in -180.0..180.0)
 
@@ -159,47 +160,31 @@ class MapFetch(
             out geom;
         """.trimIndent()
 
-        val connection = URL(OVERPASS_URL).openConnection()
-            as HttpURLConnection
+        val request = Request.Builder()
+            .url(OVERPASS_URL)
+            .header("User-Agent", "MinimalWatchCompanion/1.0")
+            .post(FormBody.Builder().add("data", query).build())
+            .build()
 
-        try {
-            connection.requestMethod = "POST"
-            connection.connectTimeout = 30_000
-            connection.readTimeout = 60_000
-            connection.doOutput = true
-            connection.setRequestProperty(
-                "Content-Type",
-                "application/x-www-form-urlencoded; charset=UTF-8"
-            )
-            connection.setRequestProperty(
-                "User-Agent",
-                "MinimalWatchCompanion/1.0"
-            )
+        val result = AppHttpClient.execute(
+            request = request,
+            connectTimeoutMs = 30_000L,
+            readTimeoutMs = 60_000L
+        )
 
-            val body = "data=" + URLEncoder.encode(query, "UTF-8")
-            connection.outputStream.use {
-                it.write(body.toByteArray(Charsets.UTF_8))
-            }
-
-            val status = connection.responseCode
-            if (status !in 200..299) {
-                val error = connection.errorStream?.bufferedReader()
-                    ?.use { it.readText() }.orEmpty()
-                throw IOException("Overpass HTTP $status: $error")
-            }
-
-            val response = connection.inputStream.bufferedReader()
-                .use { it.readText() }
-
-            MapCache(
-                center = center,
-                bounds = bounds,
-                boundaryVertices = boundary(bounds),
-                roads = parseRoads(response)
-            )
-        } finally {
-            connection.disconnect()
+        if (!result.isSuccessful) {
+            throw IOException("Overpass HTTP ${result.code}: ${result.body.orEmpty()}")
         }
+
+        val response = result.body
+            ?: throw IOException("Overpass returned HTTP ${result.code} without a response body")
+
+        MapCache(
+            center = center,
+            bounds = bounds,
+            boundaryVertices = boundary(bounds),
+            roads = parseRoads(response)
+        )
     }
 
     private fun isRefreshNeeded(

@@ -38,10 +38,6 @@ class NavigationService : Service() {
         LocationServices.getFusedLocationProviderClient(this)
     }
 
-    private val permissionManager by lazy {
-        PermissionManager(this)
-    }
-
     private var destinationLatitude: Double? = null
     private var destinationLongitude: Double? = null
     private var tracking = false
@@ -88,14 +84,17 @@ class NavigationService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startForegroundNotification()
-
-                if (!permissionManager.hasLocationPermission()) {
+                if (!PermissionManager.hasLocationPermission(this)) {
                     Log.e(TAG, "Location permission not granted")
-                    closeOsmBackend()
                     stopSelf()
                     return START_NOT_STICKY
                 }
+
+                if (!startForegroundNotification()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
                 osmBackend = OSMBackend(
                     destinationLatitude = destinationLatitude!!,
                     destinationLongitude = destinationLongitude!!
@@ -104,13 +103,13 @@ class NavigationService : Service() {
             }
 
             else -> {
-                stopSelf()
                 closeOsmBackend()
+                stopSelf()
                 return START_NOT_STICKY
             }
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun validDestination(): Boolean {
@@ -123,7 +122,7 @@ class NavigationService : Service() {
     private fun startLocationTracking() {
         if (tracking) return
 
-        if (!permissionManager.hasLocationPermission()) {
+        if (!PermissionManager.hasLocationPermission(this)) {
             closeOsmBackend()
             stopSelf()
             return
@@ -182,7 +181,7 @@ class NavigationService : Service() {
         tracking = false
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(): Boolean {
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Navigation active")
@@ -191,14 +190,23 @@ class NavigationService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Missing permission for location foreground service", e)
+            false
+        } catch (e: IllegalStateException) {
+            Log.e(TAG, "Foreground service start not allowed", e)
+            false
         }
     }
 

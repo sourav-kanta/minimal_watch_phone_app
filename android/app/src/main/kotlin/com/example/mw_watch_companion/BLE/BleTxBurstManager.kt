@@ -4,64 +4,93 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.*
 
-class BleBurstManager(private val connectionIntervalMs: Long = BleServiceParams.connInterval, 
+class BleBurstManager(private val connectionIntervalMs: Long = BleServiceParams.connInterval,
                       @Volatile private var responseHandler: BleResponseHandler) {
     private var burstJob: Job? = null
-    private val writeWorkAroundDelay = 2L // 2ms delay between writes so Android is happy
-    private var burstScope = CoroutineScope(Dispatchers.Default)
+    private val burstScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    companion object {
+        private const val TAG = "BleBurstManager"
+        private const val MAX_WRITE_RETRIES = 5
+        private const val RETRY_DELAY_MS = 15L
+        private const val DATA_ACCUMULATION_DELAY_MS = 50L
+    }
 
     // Our main objective here is to maintain a long radio
     // silence so that link layer can send MD flag as 1 from both sides
-    // This will decrease the current window time and save battery on 
+    // This will decrease the current window time and save battery on
     // both sides. We fill the controller buffer in one shot for current
     // connection window and then stay silent, even if this burst drifts over
-    // time it doesnt matter as the delay is always connection interval so one 
+    // time it doesnt matter as the delay is always connection interval so one
     // burst per connection window
+    @Synchronized
     fun start() {
         if (burstJob?.isActive == true) return
-        
-        Log.i("BleBurstManager", "Burst loop starting with drift mitigation.")
-        
+
+        Log.i("BleBurstManager", "Burst loop starting")
+
         burstJob = burstScope.launch {
-            // 1. Initial Offset for first window receive
-            val startOffset = (connectionIntervalMs * 0.8).toLong()
-            delay(startOffset)
-
-            var nextScheduledTime = SystemClock.elapsedRealtime() + connectionIntervalMs
-
+            var nextScheduledTime = 0L
             while (isActive) {
-                val packets = responseHandler.getPacketsForBurst()
-                packets.forEach { packet ->
-                    BleConnectionManager.writeCharacteristic(
-                        BleServiceParams.SERVICE_UUID,
-                        BleServiceParams.RX_CHAR_UUID,
-                        packet
-                    )
-                    // Workaround to Android Api not providing a callback
-                    // when buffer is copied to ACL buffer, so we put a 
-                    // small delay before writing next packet and android 
-                    // has enough time to copy buffer
-                    delay(writeWorkAroundDelay)
+                while (isActive && !responseHandler.hasPendingData()) {
+                    responseHandler.awaitData()
+                }
+                if (!isActive) break
+                val waitBeforeBurst = maxOf(
+                    DATA_ACCUMULATION_DELAY_MS,
+                    nextScheduledTime - SystemClock.elapsedRealtime()
+                )
+                delay(waitBeforeBurst)
+                if (!isActive || !responseHandler.hasPendingData()) continue
+                val burstStart = SystemClock.elapsedRealtime()
+                responseHandler.prepareBurst()
+                var packetFailures = 0
+                var abortBurst = false
+
+                while (isActive) {
+                    val packet = responseHandler.peekNextPacket() ?: break
+                    when (
+                        BleConnectionManager.writeCharacteristicAndWait(packet)
+                    ) {
+                        BleWriteResult.SUCCESS -> {
+                            responseHandler.popNextPacket()
+                            packetFailures = 0
+                        }
+                        BleWriteResult.REJECTED -> {
+                            if (BleConnectionManager.connectionState != BleConnectionState.READY) {
+                                abortBurst = true
+                                break
+                            }
+                            packetFailures++
+                            if (packetFailures >= MAX_WRITE_RETRIES) {
+                                Log.e(TAG, "Dropping packet (${packet.size}B) after $MAX_WRITE_RETRIES failed writes")
+                                responseHandler.popNextPacket()
+                                packetFailures = 0
+                                break
+                            }
+                            delay(RETRY_DELAY_MS)
+                        }
+                        BleWriteResult.TIMED_OUT -> {
+                            // Teardown has already been scheduled, dont write further
+                            abortBurst = true
+                            break
+                        }
+                    }
                 }
 
-                val now = SystemClock.elapsedRealtime()
-                val sleepTime = nextScheduledTime - now
-                
-                if (sleepTime > 0) {
-                    delay(sleepTime)
-                }
+                if (abortBurst) return@launch
+                val finishedAt = SystemClock.elapsedRealtime()
+                val nextAnchor = burstStart + connectionIntervalMs
 
-                nextScheduledTime = if (sleepTime < 0) {
-                    now + connectionIntervalMs
-                } else {
-                    nextScheduledTime + connectionIntervalMs
-                }
+                nextScheduledTime = if (finishedAt < nextAnchor) nextAnchor else finishedAt + connectionIntervalMs
             }
         }
     }
 
+    @Synchronized
     fun stop() {
         Log.i("BleBurstManager", "Cancelling job")
         burstJob?.cancel()
+        burstJob = null
     }
 }
