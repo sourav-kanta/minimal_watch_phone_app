@@ -11,16 +11,23 @@ object BleServiceParams {
     const val multipacketHeaderMagic: UByte = 0xB9u
     const val maxMsgPayloadSize: Int = 250
     const val maxMultiMsgPayloadSize: Int = 2048
+    const val maxWriteTimeout: Long = 4000
     val connInterval = (820L*1.25).toLong()
 }
 
 enum class BleConnectionState {
-    CONNECTED,
+    DISCONNECTED,
+    CONNECTING,
     MTU_REQUESTED,
-    MTU_REJECTED,
-    SUBSCRIPTION_STARTED,
-    READY,
-    DISCONNECTED
+    DISCOVERING_SERVICES,
+    SUBSCRIBING,
+    READY
+}
+
+enum class BleWriteResult {
+    SUCCESS,
+    REJECTED,
+    TIMED_OUT
 }
 
 enum class BlePacketParserState {
@@ -34,10 +41,6 @@ class BleParserContext {
     var currMsg: BleMessage? = null
     var offset: UInt = 0u
     var msgActive: Boolean = false
-}
-
-interface BleMessageIngestor {
-    fun ingest(message: BleMessage)
 }
 
 enum class BleOpCode(val raw: UByte) {

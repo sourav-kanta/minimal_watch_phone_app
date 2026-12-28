@@ -22,15 +22,23 @@ class BlePacketParser (private val targetQueue: DataQueue<BleMessage>) {
 
         val firstByte = packet[rPos++]
         if (firstByte == 0u.toUByte()) {
+            if (parseCtx.msgActive) {
+                Log.w("BlePacketParser", "Unexpected non continuation packet -> resync")
+            }
             resetContext()
         } 
         // Continuation packet
-        else {
+        else if(firstByte == 1u.toUByte()){
             // Check if we expect a non continuation packet
             if (!parseCtx.msgActive) {
                 Log.w("BlePacketParser", "Unexpected continuation packet -> resync")
                 resetContext()
             }
+        }
+        else {
+            Log.e("BlePacketParser", "unexpected continuation byte $firstByte")
+            resetContext()
+            return
         }
 
         while (rPos < packet.size) { 

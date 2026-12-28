@@ -1,21 +1,25 @@
 package com.example.mw_watch_companion.BLE
 
-import java.util.concurrent.ConcurrentLinkedQueue
 import android.util.Log
+import kotlinx.coroutines.channels.Channel
 
 import com.example.mw_watch_companion.common.DataIngestor
 
 class BleResponseHandler(private val targetMtu:Int) : DataIngestor<BleMessage>{
 
-    private val readyPackets = ConcurrentLinkedQueue<ByteArray>()
+    init {
+        require(targetMtu >= 5) { "MTU must at least be 5, got $targetMtu" }
+    }
+
+    private val readyPackets = ArrayDeque<ByteArray>()
     private var currMsg: UByteArray = UByteArray(targetMtu)
     private var wPos: Int = 0
-
+    private val dataReady = Channel<Unit>(capacity = Channel.CONFLATED)
 
     init {
         wPos = 0
         // Set flag to New Packet (0)
-        currMsg[wPos++] = 0u 
+        currMsg[wPos++] = 0u
         readyPackets.clear()
     }
 
@@ -27,6 +31,10 @@ class BleResponseHandler(private val targetMtu:Int) : DataIngestor<BleMessage>{
     fun pack(message: BleMessage) {
         val msgData = message.serializeMessage()
         packData(msgData)
+        val result = dataReady.trySend(Unit)
+        if(result.isFailure) {
+            Log.e("BleResponseHandler", "Unable to signal packet ready")
+        }
     }
 
     @Synchronized
@@ -36,15 +44,14 @@ class BleResponseHandler(private val targetMtu:Int) : DataIngestor<BleMessage>{
 
         while (offset < totalSize) {
             val remainingInPacket = currMsg.size - wPos
-            
-            if (remainingInPacket < 4) {
-                val isContinuing = (offset < totalSize)
-                flushCurrentBuffer(isContinuation = isContinuing)
+
+            if (offset == 0 && remainingInPacket < 4) {
+                flushCurrentBuffer(isContinuation = false)
                 continue
             }
 
-            val bytesToWrite = minOf(totalSize - offset, currMsg.size - wPos)
-            
+            val bytesToWrite = minOf(totalSize - offset, remainingInPacket)
+
             data.copyInto(
                 destination = currMsg,
                 destinationOffset = wPos,
@@ -64,30 +71,34 @@ class BleResponseHandler(private val targetMtu:Int) : DataIngestor<BleMessage>{
     }
 
     private fun flushCurrentBuffer(isContinuation: Boolean) {
-        val finalBytes = currMsg.sliceArray(0 until wPos).toByteArray()
-        readyPackets.add(finalBytes)
-        
+        if(wPos > 1) {
+            val finalBytes = currMsg.sliceArray(0 until wPos).toByteArray()
+            readyPackets.addLast(finalBytes)
+        }
+
         wPos = 0
         currMsg[wPos++] = if (isContinuation) 1u else 0u
     }
 
     @Synchronized
-    fun getPacketsForBurst(): List<ByteArray> {
+    fun prepareBurst() {
         if (wPos > 1) {
-            // Add the current buffer directly to the queue
-            val finalBytes = currMsg.sliceArray(0 until wPos).toByteArray()
-            readyPackets.add(finalBytes)
-            
-            // Reset the buffer for the next time we start packing
-            wPos = 0
-            currMsg[wPos++] = 0u 
+            flushCurrentBuffer(isContinuation = false)
         }
+    }
 
-        // Collect all ready packets
-        val list = mutableListOf<ByteArray>()
-        while (!readyPackets.isEmpty()) {
-            readyPackets.poll()?.let { list.add(it) }
-        }
-        return list
+    @Synchronized
+    fun peekNextPacket(): ByteArray? = readyPackets.firstOrNull()
+
+    @Synchronized
+    fun popNextPacket() {
+        readyPackets.removeFirstOrNull()
+    }
+
+    @Synchronized
+    fun hasPendingData(): Boolean = wPos > 1 || readyPackets.isNotEmpty()
+
+    suspend fun awaitData() {
+        dataReady.receive()
     }
 }

@@ -1,7 +1,11 @@
 package com.example.mw_watch_companion.BLE
 
 import android.util.Log
-import android.os.Handler
+import java.util.concurrent.Executors
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 
 import com.example.mw_watch_companion.common.DataQueue
 import com.example.mw_watch_companion.common.DataConsumer
@@ -12,27 +16,38 @@ class BleDataChannel (){
     val txQueue = DataQueue<BleMessage>("WatchTxQueue")
 
     private val rxIngestor = BleRequestHandler(txQueue)
-    private var txIngestor = BleResponseHandler(BleConnectionManager.effectiveMtu)
+    private val txIngestor = BleResponseHandler(BleServiceParams.maxMTU - 3)
 
-    private val rxConsumer = DataConsumer<BleMessage>(rxQueue, rxIngestor, "MWRxConsumer")
-    private var txConsumer = DataConsumer<BleMessage>(txQueue, txIngestor, "MWTxConsumer")
+    private val rxConsumer = DataConsumer<BleMessage>(rxQueue, rxIngestor, "MWRxConsumer", true)
+    private val txConsumer = DataConsumer<BleMessage>(txQueue, txIngestor, "MWTxConsumer", true)
 
     private val rxParser = BlePacketParser(rxQueue)
-    private var txburstManager = BleBurstManager(BleServiceParams.connInterval, txIngestor) 
+    private val txburstManager = BleBurstManager(BleServiceParams.connInterval, txIngestor)
 
     private val multiPacketGenerator = BleMultiPacketGenerator()
 
+    private val rxParsingThread = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BleRxParser").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val rxParsingScope = CoroutineScope(SupervisorJob() + rxParsingThread)
+
     init {
         start()
-        pause()
     }
+
+    /* no longer used as we only transmit at fixed MTU now
 
     @Synchronized
     fun updateMtu(mtu: Int) {
+        if (mtu == currentMtu) {
+            Log.d("BleDataChannel", "MTU unchanged ($mtu), skipping TX hotswap")
+            return
+        }
+        currentMtu = mtu
         // Drops the current TX buffers and creates new ones
         // as we can no longer use the old packets
-        // In future we may write a refuribish packet method 
-        // that consumes unsent packets and creates new packets 
+        // In future we may write a refuribish packet method
+        // that consumes unsent packets and creates new packets
         // out of them for updated MTU
         txIngestor = BleResponseHandler(mtu)
         txConsumer.stop()
@@ -42,6 +57,7 @@ class BleDataChannel (){
         txburstManager = BleBurstManager(BleServiceParams.connInterval, txIngestor)
         Log.i("BleDataChannel", "Hotswapped TX channel")
     }
+    */
 
     @Synchronized
     fun start() {
@@ -66,32 +82,38 @@ class BleDataChannel (){
         txburstManager.start()
     }
 
-    fun acceptNewPacket(mainHandler:Handler, rawBytes: ByteArray) {
-        mainHandler.post {
+    fun acceptNewPacket(rawBytes: ByteArray) {
+        rxParsingScope.launch {
             rxParser.parseNextPacket(rawBytes.asUByteArray())
         }
     }
 
     fun acceptNotification(notification: UByteArray) {
-        val hdrBytes = ubyteArrayOf(BleServiceParams.msgHeaderMagic, BleOpCode.NOTIFICATION_SEND.raw,
-                                    0u, notification.size.toUByte())
-        val hdr = BleMessageHeader.parseHeader(hdrBytes)?: return 
-        val msg = BleMessage(hdr).apply { this.payload = notification }
+        if(notification.size > BleServiceParams.maxMsgPayloadSize) {
+            Log.e("BleDataChannel", "Notification exceeds max size : (${notification.size}). Dropping!")
+            return
+        }
+        val hdr = BleMessageHeader(BleOpCode.NOTIFICATION_SEND.raw, 0u, notification.size.toUByte())
+        val msg = BleMessage(hdr, notification)
         txQueue.push(msg)
     }
 
-    @Synchronized
     fun acceptMapFrame(payload: UByteArray, watchApp: UByte) {
+        enqueueMultichunkPacket(BleOpCode.MAPFRAME_SEND.raw, watchApp, payload)
+    }
+
+    @Synchronized
+    private fun enqueueMultichunkPacket(opcode: UByte, reqApp: UByte, payload: UByteArray) {
         if (payload.isEmpty()) {
-            Log.w("BleDataChannel", "Ignoring empty map payload")
+            Log.w("BleDataChannel", "Ignoring empty multichunk packet")
             return
         }
         val packets = multiPacketGenerator.generate(
-            opcode = BleOpCode.MAPFRAME_SEND.raw,
-            reqApp = watchApp,
+            opcode = opcode,
+            reqApp = reqApp,
             payload = payload
         ) ?: run {
-            Log.e("BleDataChannel", "Failed to generate multichunk map frame")
+            Log.e("BleDataChannel", "Failed to generate multichunk packet (opcode=0x%02X)".format(opcode.toInt()))
             return
         }
         for (packet in packets) {
